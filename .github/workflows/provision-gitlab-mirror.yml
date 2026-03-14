@@ -1,0 +1,194 @@
+name: Provision GitLab Mirror
+
+# Can be triggered manually from a repo's Actions tab (workflow_dispatch),
+# or called as a reusable workflow from another repo (workflow_call).
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create or update GitLab project and configure pull mirror
+        uses: actions/github-script@v7
+        env:
+          # The base URL of your GitLab instance, e.g. https://gitlab.com
+          GITLAB_HOST: ${{ secrets.GITLAB_HOST }}
+
+          # A GitLab personal/group access token with api + write_repository scopes
+          GITLAB_API_TOKEN: ${{ secrets.GITLAB_API_TOKEN }}
+
+          # Numeric ID of the top-level GitLab group that will own all mirrored projects
+          GITLAB_TOP_LEVEL_GROUP_ID: ${{ secrets.GITLAB_TOP_LEVEL_GROUP_ID }}
+
+          # Path/name of the second-level subgroup used when no tenant is specified
+          # e.g. "internal" → top-level-group/internal/product/aspect/repo
+          GITLAB_ORG_SUBGROUP: ${{ secrets.GITLAB_ORG_SUBGROUP }}
+
+          # GitHub username (or bot account) used in the authenticated clone URL
+          MIRROR_USERNAME: ${{ secrets.MIRROR_USERNAME }}
+
+          # A GitHub PAT (classic, repo scope) for the account above
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        with:
+          script: |
+            const GITLAB_HOST        = process.env.GITLAB_HOST;
+            const GITLAB_API_TOKEN   = process.env.GITLAB_API_TOKEN;
+            const TOP_LEVEL_GROUP_ID = process.env.GITLAB_TOP_LEVEL_GROUP_ID;
+            const ORG_SUBGROUP       = process.env.GITLAB_ORG_SUBGROUP;
+            const MIRROR_USERNAME    = process.env.MIRROR_USERNAME;
+            const MIRROR_TOKEN       = process.env.MIRROR_TOKEN;
+
+            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
+
+            console.log("----- GitLab Mirror Provisioning Started -----");
+            console.log("Repo:", repoFullName);
+
+            // ─── 1. Read GitHub topics to reconstruct the naming hierarchy ──────
+            //
+            // Topics were stamped by the repository-provisioning workflow and act as
+            // the single source of truth for group/project names on GitLab.
+            const { data: topicData } = await github.rest.repos.getAllTopics({
+              owner: context.repo.owner,
+              repo: context.repo.repo
+            });
+
+            const topics = topicData.names;
+            console.log("Topics found:", topics);
+
+            function extractTopic(prefix) {
+              const match = topics.find(t => t.startsWith(`${prefix}-`));
+              return match ? match.slice(prefix.length + 1) : null;
+            }
+
+            const product = extractTopic("product");
+            const aspect  = extractTopic("aspect");
+            const name    = extractTopic("repo");
+            const tenant  = extractTopic("tenant");
+
+            if (!product || !aspect || !name) {
+              core.setFailed(
+                `Could not extract required topics (product, aspect, repo). Found: ${topics.join(", ")}`
+              );
+              return;
+            }
+
+            console.log(`Product : ${product}`);
+            console.log(`Aspect  : ${aspect}`);
+            console.log(`Name    : ${name}`);
+            console.log(`Tenant  : ${tenant ?? "none"}`);
+
+            // ─── 2. GitLab API helpers ───────────────────────────────────────────
+            async function glFetch(method, path, body) {
+              const res = await fetch(`${GITLAB_HOST}/api/v4${path}`, {
+                method,
+                headers: {
+                  "PRIVATE-TOKEN": GITLAB_API_TOKEN,
+                  "Content-Type": "application/json"
+                },
+                ...(body ? { body: JSON.stringify(body) } : {})
+              });
+
+              const data = await res.json();
+
+              if (!res.ok) {
+                throw new Error(
+                  `GitLab API [${method} ${path}]: ${JSON.stringify(data)}`
+                );
+              }
+
+              return data;
+            }
+
+            // Idempotent: returns the existing subgroup if already present,
+            // otherwise creates it under parentId.
+            async function findOrCreateGroup(parentId, groupPath, groupName) {
+              const res = await fetch(
+                `${GITLAB_HOST}/api/v4/groups/${parentId}/subgroups?search=${encodeURIComponent(groupPath)}&per_page=100`,
+                { headers: { "PRIVATE-TOKEN": GITLAB_API_TOKEN } }
+              );
+              const subgroups = await res.json();
+              const existing  = subgroups.find(
+                g => g.path === groupPath || g.name === groupPath
+              );
+
+              if (existing) {
+                console.log(`  ✅ Found group  : ${existing.full_path} (id=${existing.id})`);
+                return existing;
+              }
+
+              console.log(`  ➕ Creating group: ${groupName} under parent ${parentId}`);
+              const created = await glFetch("POST", "/groups", {
+                name:       groupName,
+                path:       groupPath,
+                parent_id:  parseInt(parentId),
+                visibility: "private"
+              });
+              console.log(`  ✅ Created group : ${created.full_path} (id=${created.id})`);
+              return created;
+            }
+
+            // ─── 3. Build nested group hierarchy ────────────────────────────────
+            //
+            //  Without tenant:                   With tenant:
+            //    top-level-group                   top-level-group
+            //    └── ORG_SUBGROUP                  └── tenant
+            //        └── product                       └── product
+            //            └── aspect                        └── aspect
+            //                └── repo-name                     └── repo-name
+            //
+            console.log("\nResolving GitLab group hierarchy...");
+
+            const secondLevelPath = tenant ?? ORG_SUBGROUP;
+            const secondLevel     = await findOrCreateGroup(TOP_LEVEL_GROUP_ID, secondLevelPath, secondLevelPath);
+            const productGroup    = await findOrCreateGroup(secondLevel.id, product, product);
+            const aspectGroup     = await findOrCreateGroup(productGroup.id, aspect, aspect);
+
+            // ─── 4. Find or create the GitLab project ───────────────────────────
+            console.log(`\nLooking for project '${name}' in ${aspectGroup.full_path}...`);
+
+            const projectsRes = await fetch(
+              `${GITLAB_HOST}/api/v4/groups/${aspectGroup.id}/projects?search=${encodeURIComponent(name)}&per_page=100`,
+              { headers: { "PRIVATE-TOKEN": GITLAB_API_TOKEN } }
+            );
+            const projects = await projectsRes.json();
+            const existing = projects.find(p => p.path === name || p.name === name);
+
+            let projectId, projectUrl;
+
+            if (existing) {
+              projectId  = existing.id;
+              projectUrl = existing.web_url;
+              console.log(`Found existing project: ${projectUrl} (id=${projectId})`);
+            } else {
+              console.log(`Creating project '${name}'...`);
+              const created = await glFetch("POST", "/projects", {
+                name,
+                path:         name,
+                namespace_id: aspectGroup.id,
+                visibility:   "private"
+              });
+              projectId  = created.id;
+              projectUrl = created.web_url;
+              console.log(`Project created: ${projectUrl} (id=${projectId})`);
+            }
+
+            // ─── 5. Configure pull mirror ────────────────────────────────────────
+            //
+            // NOTE: Pull mirroring requires GitLab Premium or GitLab EE.
+            // Self-hosted CE users will need to implement push mirroring instead.
+            const authCloneUrl = `https://${MIRROR_USERNAME}:${MIRROR_TOKEN}@github.com/${repoFullName}.git`;
+
+            console.log("\nConfiguring pull mirroring...");
+            await glFetch("PUT", `/projects/${projectId}/mirror/pull`, {
+              enabled: true,
+              url:     authCloneUrl
+            });
+
+            console.log("✅ Pull mirroring enabled/updated.");
+            console.log(`\nGitLab project : ${projectUrl}`);
+            console.log(`Source repo    : https://github.com/${repoFullName}.git`);
